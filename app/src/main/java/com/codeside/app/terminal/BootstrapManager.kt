@@ -114,14 +114,15 @@ class BootstrapManager(private val context: Context) {
                 val left = parts[0].trim()
                 val right = parts[1].trim()
                 if (left.isEmpty() || right.isEmpty()) return@forEach
-                // Termux SYMLINKS.txt is usually: path←target
-                val linkPath = safeResolve(prefix, left)
-                val target = right
-                try { if (linkPath.exists()) linkPath.delete() } catch (_: Throwable) {}
+                // Termux SYMLINKS.txt format: target←link_path
+                val linkPath = safeResolve(prefix, right)
+                val target = left
+                try { android.system.Os.remove(linkPath.absolutePath) } catch (_: Throwable) { try { linkPath.delete() } catch (_: Throwable) {} }
                 linkPath.parentFile?.mkdirs()
                 try {
                     android.system.Os.symlink(target, linkPath.absolutePath)
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    com.codeside.app.util.AppLog.log("Bootstrap", "symlink failed: ${linkPath.path} -> $target: ${t.message}")
                 }
             } catch (t: Throwable) {
                 com.codeside.app.util.AppLog.log("Bootstrap", "skip symlink: ${trimmed.take(120)}: ${t.message}")
