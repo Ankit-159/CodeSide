@@ -25,11 +25,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-private fun buildSystemPrompt(workspacePath: String): String = """You are CodeSide, an AI coding agent running inside an Android app.
+private fun buildSystemPrompt(workspacePath: String, homePath: String, prefixPath: String): String = """You are CodeSide, an AI coding agent running inside an Android app.
 Help the user with coding, debugging, terminal commands, and file tasks in their workspace.
 Be clear, concise, and practical. When actions are needed, use available tools.
 Available tools: run_command, read_file, write_file, edit_file, list_dir, search, list_granted_folders, read_granted_uri.
-Workspace path: $workspacePath
+Workspace path (file tools and default run_command cwd): $workspacePath
+Terminal home: $homePath
+Terminal prefix: $prefixPath
 For destructive or sensitive actions, be careful and explain what you are doing.
 When showing code or commands, use markdown formatting."""
 
@@ -56,10 +58,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     private var currentCall: Cancellable? = null
+    private var toolJob: kotlinx.coroutines.Job? = null
+    private var streamGeneration: Long = 0L
 
     private val pendingToolCalls = mutableListOf<ProviderEvent.ToolCall>()
     private var pendingExecution: MutableList<ProviderEvent.ToolCall> = mutableListOf()
     private val completedToolMessages = mutableListOf<ChatMessage>()
+    private var toolStepCount: Int = 0
+    private val maxToolSteps: Int = 12
+    private var toolLoopActive: Boolean = false
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -86,6 +93,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retry() {
         if (_uiState.value.isStreaming) return
+        toolStepCount = 0
         _uiState.update { state ->
             val msgs = state.messages.toMutableList()
             val last = msgs.lastOrNull()
@@ -99,6 +107,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun regenerate() {
         if (_uiState.value.isStreaming) return
+        toolStepCount = 0
         val msgs = _uiState.value.messages.toMutableList()
         val lastUserIdx = msgs.indexOfLast { it.role == ChatRole.USER }
         if (lastUserIdx < 0) return
@@ -241,6 +250,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun send() {
         val text = _uiState.value.input.trim()
         if (text.isBlank() || _uiState.value.isStreaming) return
+        toolStepCount = 0
         val userMsg = ChatMessage(role = ChatRole.USER, content = text)
         _uiState.update { it.copy(messages = it.messages + userMsg, input = "", error = null) }
         persist()
@@ -264,6 +274,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
         val assistantMsg = ChatMessage(role = ChatRole.ASSISTANT, content = "", isStreaming = true, model = profile.model)
         pendingToolCalls.clear()
+        val generation = ++streamGeneration
         _uiState.update { state ->
             state.copy(
                 messages = state.messages.map { if (it.isStreaming) it.copy(isStreaming = false) else it } + assistantMsg,
@@ -272,24 +283,39 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
+        val filesDir = getApplication<Application>().filesDir
         val system = ChatMessage(
             role = ChatRole.SYSTEM,
-            content = buildSystemPrompt(getApplication<Application>().filesDir.absolutePath),
+            content = buildSystemPrompt(
+                workspacePath = agentTools.workspace.root.absolutePath,
+                homePath = java.io.File(filesDir, "home").absolutePath,
+                prefixPath = java.io.File(filesDir, "usr").absolutePath,
+            ),
         )
         val messagesForApi = listOf(system) + _uiState.value.messages.filter { !it.isStreaming && it.role != ChatRole.SYSTEM }
         val client = ProviderFactory.get(profile.type)
         currentCall = client.streamChat(profile, messagesForApi) { event ->
-            viewModelScope.launch(Dispatchers.Main) { handleEvent(event) }
+            viewModelScope.launch(Dispatchers.Main) {
+                if (generation == streamGeneration) handleEvent(event)
+            }
         }
     }
 
     fun stop() {
+        streamGeneration++
+        toolLoopActive = false
         currentCall?.cancel()
         currentCall = null
+        toolJob?.cancel()
+        toolJob = null
         pendingToolCalls.clear()
+        pendingExecution.clear()
+        completedToolMessages.clear()
+        toolStepCount = 0
         _uiState.update { state ->
             state.copy(
                 isStreaming = false,
+                pendingApproval = null,
                 messages = state.messages.map { if (it.isStreaming) it.copy(isStreaming = false) else it },
             )
         }
@@ -302,15 +328,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             is ProviderEvent.ToolCall -> {
                 pendingToolCalls += event
                 updateStreaming {
-                    it.copy(toolCards = it.toolCards + ToolCard(title = event.name, detail = event.arguments, state = ToolCardState.RUNNING))
+                    it.copy(
+                        toolCards = it.toolCards + ToolCard(
+                            toolCallId = event.id,
+                            title = event.name,
+                            detail = event.arguments,
+                            state = ToolCardState.RUNNING,
+                        )
+                    )
                 }
             }
             is ProviderEvent.Error -> {
                 currentCall = null
+                toolLoopActive = false
+                toolJob?.cancel()
+                toolJob = null
                 pendingToolCalls.clear()
+                pendingExecution.clear()
+                completedToolMessages.clear()
                 _uiState.update { state ->
                     state.copy(
                         isStreaming = false,
+                        pendingApproval = null,
                         error = event.message,
                         messages = state.messages.map { msg ->
                             if (msg.isStreaming) msg.copy(isStreaming = false, content = msg.content.ifBlank { "Error: ${event.message}" }) else msg
@@ -339,13 +378,32 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun executeToolCalls(calls: List<ProviderEvent.ToolCall>) {
-        val toolInfos = calls.map { com.codeside.app.data.model.ToolCallInfo(it.id, it.name, it.arguments) }
+        if (toolStepCount >= maxToolSteps) {
+            _uiState.update { state ->
+                state.copy(
+                    isStreaming = false,
+                    error = "Tool step limit reached ($maxToolSteps). Stopping to prevent an infinite loop.",
+                )
+            }
+            persist()
+            return
+        }
+        toolStepCount++
+        toolLoopActive = true
+        val toolInfos = calls.map {
+            com.codeside.app.data.model.ToolCallInfo(
+                id = it.id,
+                name = it.name,
+                arguments = it.arguments,
+                thoughtSignature = it.thoughtSignature,
+            )
+        }
         _uiState.update { state ->
             val idx = state.messages.indexOfLast { it.role == ChatRole.ASSISTANT }
             if (idx < 0) return@update state
             val updated = state.messages.toMutableList()
             updated[idx] = updated[idx].copy(toolCalls = toolInfos)
-            state.copy(messages = updated)
+            state.copy(messages = updated, isStreaming = true)
         }
         pendingExecution = calls.toMutableList()
         completedToolMessages.clear()
@@ -363,9 +421,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun processNextTool() {
+        if (!toolLoopActive) return
         val next = pendingExecution.firstOrNull() ?: run {
             val msgs = completedToolMessages.toList()
             completedToolMessages.clear()
+            toolLoopActive = false
             _uiState.update { state ->
                 state.copy(
                     messages = (state.messages + msgs).map { if (it.isStreaming) it.copy(isStreaming = false) else it },
@@ -373,6 +433,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             persist()
+            if (toolStepCount >= maxToolSteps) {
+                _uiState.update { it.copy(error = "Tool step limit reached ($maxToolSteps). Stopping to prevent an infinite loop.") }
+                return
+            }
             startAssistantResponse()
             return
         }
@@ -392,7 +456,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun denyPendingTool() {
         val pending = _uiState.value.pendingApproval ?: return
         _uiState.update { it.copy(pendingApproval = null) }
-        pendingExecution.remove(pending.call)
+        if (!toolLoopActive) return
+        pendingExecution.removeAll { it.id == pending.call.id }
         completedToolMessages += ChatMessage(
             role = ChatRole.TOOL,
             content = "Denied by user.",
@@ -400,14 +465,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             toolName = pending.call.name,
             toolArgs = pending.call.arguments,
         )
-        markToolCard(pending.call.name, ToolCardState.ERROR, "Denied by user.")
+        markToolCard(pending.call.id, pending.call.name, ToolCardState.ERROR, "Denied by user.")
         processNextTool()
     }
 
     private fun executeApprovedTool(call: ProviderEvent.ToolCall) {
-        pendingExecution.remove(call)
-        viewModelScope.launch(Dispatchers.Default) {
+        pendingExecution.removeAll { it.id == call.id }
+        toolJob?.cancel()
+        toolJob = viewModelScope.launch(Dispatchers.Default) {
             val result = runTool(call.name, call.arguments)
+            if (!toolLoopActive) return@launch
             val status = if (result.ok) ToolCardState.DONE else ToolCardState.ERROR
             completedToolMessages += ChatMessage(
                 role = ChatRole.TOOL,
@@ -417,37 +484,75 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 toolArgs = call.arguments,
             )
             launch(Dispatchers.Main) {
-                markToolCard(call.name, status, result.output.take(4000))
+                if (!toolLoopActive) return@launch
+                markToolCard(call.id, call.name, status, result.output.take(4000))
                 processNextTool()
             }
         }
     }
 
-    private fun markToolCard(name: String, status: ToolCardState, detail: String) {
+    private fun markToolCard(toolCallId: String, name: String, status: ToolCardState, detail: String) {
         _uiState.update { state ->
-            val idx = state.messages.indexOfLast { it.role == ChatRole.ASSISTANT && it.toolCalls.isNotEmpty() }
+            val idx = state.messages.indexOfLast { it.role == ChatRole.ASSISTANT && it.toolCards.isNotEmpty() }
             if (idx < 0) return@update state
             val updated = state.messages.toMutableList()
             val msg = updated[idx]
-            updated[idx] = msg.copy(toolCards = msg.toolCards.map { c ->
-                if (c.title == name && c.state == ToolCardState.RUNNING) c.copy(state = status, detail = detail) else c
-            })
+            var marked = false
+            val cards = msg.toolCards.map { c ->
+                val idMatch = toolCallId.isNotBlank() && c.toolCallId == toolCallId
+                val fallbackMatch = toolCallId.isBlank() && c.toolCallId.isBlank() && c.title == name && c.state == ToolCardState.RUNNING
+                if (!marked && (idMatch || fallbackMatch) && c.state == ToolCardState.RUNNING) {
+                    marked = true
+                    c.copy(state = status, detail = detail)
+                } else c
+            }
+            updated[idx] = msg.copy(toolCards = cards)
             state.copy(messages = updated)
         }
     }
 
     private fun runTool(name: String, argsJson: String): com.codeside.app.agent.ToolResult {
-        val args = runCatching { json.parseToJsonElement(argsJson).jsonObject }.getOrNull()
-        fun s(key: String) = args?.get(key)?.jsonPrimitive?.contentOrNull ?: ""
+        val args = runCatching { json.parseToJsonElement(argsJson).jsonObject }.getOrElse {
+            return com.codeside.app.agent.ToolResult(false, "Invalid tool arguments JSON: ${it.message}")
+        }
+        fun s(key: String) = args[key]?.jsonPrimitive?.contentOrNull ?: ""
         return when (name) {
-            "run_command" -> agentTools.runCommand(s("command"))
-            "read_file" -> agentTools.readFile(s("path"))
-            "write_file" -> agentTools.writeFile(s("path"), s("content"))
-            "edit_file" -> agentTools.editFile(s("path"), s("oldString"), s("newString"))
+            "run_command" -> {
+                val command = s("command")
+                if (command.isBlank()) return com.codeside.app.agent.ToolResult(false, "run_command requires 'command'")
+                agentTools.runCommand(command = command, cwd = s("cwd").ifBlank { "." })
+            }
+            "read_file" -> {
+                val path = s("path")
+                if (path.isBlank()) return com.codeside.app.agent.ToolResult(false, "read_file requires 'path'")
+                agentTools.readFile(path)
+            }
+            "write_file" -> {
+                val path = s("path")
+                if (path.isBlank()) return com.codeside.app.agent.ToolResult(false, "write_file requires 'path'")
+                if (!args.containsKey("content")) return com.codeside.app.agent.ToolResult(false, "write_file requires 'content'")
+                agentTools.writeFile(path, s("content"))
+            }
+            "edit_file" -> {
+                val path = s("path")
+                if (path.isBlank()) return com.codeside.app.agent.ToolResult(false, "edit_file requires 'path'")
+                if (!args.containsKey("oldString") || !args.containsKey("newString")) {
+                    return com.codeside.app.agent.ToolResult(false, "edit_file requires 'oldString' and 'newString'")
+                }
+                agentTools.editFile(path, s("oldString"), s("newString"))
+            }
             "list_dir" -> agentTools.listDir(s("path").ifBlank { "." })
-            "search" -> agentTools.search(s("query"), s("path").ifBlank { "." })
+            "search" -> {
+                val query = s("query")
+                if (query.isBlank()) return com.codeside.app.agent.ToolResult(false, "search requires 'query'")
+                agentTools.search(query, s("path").ifBlank { "." })
+            }
             "list_granted_folders" -> agentTools.listGrantedFolders()
-            "read_granted_uri" -> agentTools.readGrantedUri(s("uri"))
+            "read_granted_uri" -> {
+                val uri = s("uri")
+                if (uri.isBlank()) return com.codeside.app.agent.ToolResult(false, "read_granted_uri requires 'uri'")
+                agentTools.readGrantedUri(uri)
+            }
             else -> com.codeside.app.agent.ToolResult(false, "Unknown tool: $name")
         }
     }

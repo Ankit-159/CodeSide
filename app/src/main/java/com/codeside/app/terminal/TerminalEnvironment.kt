@@ -50,8 +50,7 @@ class TerminalEnvironment(private val context: Context) {
         if (binDir.exists()) pathParts += binDir.absolutePath
         pathParts += "/system/bin"
         pathParts += "/system/xbin"
-        val nativeLibDir = context.applicationInfo.nativeLibraryDir
-        val ldPreload = File(nativeLibDir, "libcodeside-exec.so")
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir.orEmpty()
         val envFile = File(homeDir, ".codeside_env")
         val env = mutableListOf(
             "HOME=${homeDir.absolutePath}",
@@ -66,12 +65,15 @@ class TerminalEnvironment(private val context: Context) {
             "PS1=\\W \\$ ",
             "ANDROID_ROOT=/system",
             "ANDROID_DATA=/data",
-            "CODESIDE_NATIVE_LIB_DIR=$nativeLibDir",
             "CODESIDE_APP_ID=${context.packageName}",
             "CODESIDE_ANDROID_SDK=${Build.VERSION.SDK_INT}",
         )
-        if (ldPreload.exists()) {
-            env += "LD_PRELOAD=${ldPreload.absolutePath}"
+        if (nativeLibDir.isNotBlank()) {
+            env += "CODESIDE_NATIVE_LIB_DIR=$nativeLibDir"
+            val ldPreload = File(nativeLibDir, "libcodeside-exec.so")
+            if (ldPreload.exists()) {
+                env += "LD_PRELOAD=${ldPreload.absolutePath}"
+            }
         }
         return env.toTypedArray()
     }

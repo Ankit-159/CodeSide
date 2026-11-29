@@ -115,6 +115,8 @@ Java_com_codeside_app_terminal_PtyBridge_nativeStart(JNIEnv *env, jclass clazz, 
         if (slaveFd > STDERR_FILENO) close(slaveFd);
         close(masterFd);
 
+        for (int fd = STDERR_FILENO + 1; fd < 1024; fd++) close(fd);
+
         if (cwdStr != NULL) {
             if (chdir(cwdStr) != 0) _exit(127);
         }
@@ -125,8 +127,14 @@ Java_com_codeside_app_terminal_PtyBridge_nativeStart(JNIEnv *env, jclass clazz, 
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 0);
 
-        execl("/system/bin/sh", "sh", "-c", cmdStr, (char *)NULL);
-        execl("/bin/sh", "sh", "-c", cmdStr, (char *)NULL);
+        if (cmdStr != NULL && cmdStr[0] == '/') {
+            const char *slash = strrchr(cmdStr, '/');
+            const char *base = (slash != NULL && slash[1] != '\0') ? slash + 1 : cmdStr;
+            execl(cmdStr, base, (char *)NULL);
+        }
+
+        execl("/system/bin/sh", "sh", "-c", cmdStr ? cmdStr : "", (char *)NULL);
+        execl("/bin/sh", "sh", "-c", cmdStr ? cmdStr : "", (char *)NULL);
         _exit(127);
     }
 

@@ -24,22 +24,57 @@ class ChatStore(context: Context) {
     private val root = File(context.filesDir, "chat_sessions").apply { mkdirs() }
     private val indexFile = File(root, "index.json")
     private val legacyFile = File(context.filesDir, "chat_history.json")
+    private val lock = Any()
 
-    fun loadSessions(): List<ChatSessionMeta> {
-        migrateLegacyIfNeeded()
-        val metas = readIndex().sortedByDescending { it.updatedAt }
-        if (metas.isNotEmpty()) return metas
-        val created = createSession()
-        return listOf(created.toMeta())
+    private fun writeTextAtomic(file: File, text: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp-${Thread.currentThread().id}-${System.nanoTime()}")
+        tmp.writeText(text)
+        if (!tmp.renameTo(file)) {
+            file.writeText(text)
+            tmp.delete()
+        }
     }
 
-    fun loadSession(id: String): ChatSession? {
+    fun loadSessions(): List<ChatSessionMeta> = synchronized(lock) {
+        migrateLegacyIfNeededLocked()
+        val metas = readIndexLocked().sortedByDescending { it.updatedAt }
+        if (metas.isNotEmpty()) return@synchronized metas
+        val created = createSessionLocked()
+        listOf(created.toMeta())
+    }
+
+    fun loadSession(id: String): ChatSession? = synchronized(lock) {
         val file = sessionFile(id)
-        if (!file.exists()) return null
-        return runCatching { json.decodeFromString<ChatSession>(file.readText()) }.getOrNull()
+        if (!file.exists()) return@synchronized null
+        runCatching { json.decodeFromString<ChatSession>(file.readText()) }.getOrNull()
     }
 
-    fun createSession(title: String = "New chat"): ChatSession {
+    fun createSession(title: String = "New chat"): ChatSession = synchronized(lock) {
+        createSessionLocked(title)
+    }
+
+    fun saveSession(session: ChatSession) {
+        synchronized(lock) {
+            saveSessionLocked(session)
+        }
+    }
+
+    fun deleteSession(id: String) {
+        synchronized(lock) {
+            runCatching { sessionFile(id).delete() }
+            val next = readIndexLocked().filterNot { it.id == id }
+            writeIndexLocked(next)
+        }
+    }
+
+    fun renameSession(id: String, title: String) {
+        synchronized(lock) {
+            val session = loadSessionLocked(id) ?: return@synchronized
+            saveSessionLocked(session.copy(title = title.ifBlank { "New chat" }, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    private fun createSessionLocked(title: String = "New chat"): ChatSession {
         val now = System.currentTimeMillis()
         val session = ChatSession(
             id = UUID.randomUUID().toString(),
@@ -48,25 +83,20 @@ class ChatStore(context: Context) {
             updatedAt = now,
             messages = emptyList(),
         )
-        saveSession(session)
+        saveSessionLocked(session)
         return session
     }
 
-    fun saveSession(session: ChatSession) {
+    private fun loadSessionLocked(id: String): ChatSession? {
+        val file = sessionFile(id)
+        if (!file.exists()) return null
+        return runCatching { json.decodeFromString<ChatSession>(file.readText()) }.getOrNull()
+    }
+
+    private fun saveSessionLocked(session: ChatSession) {
         val clean = session.copy(messages = session.messages.filter { !it.isStreaming })
-        runCatching { sessionFile(clean.id).writeText(json.encodeToString(clean)) }
-        upsertIndex(clean.toMeta())
-    }
-
-    fun deleteSession(id: String) {
-        runCatching { sessionFile(id).delete() }
-        val next = readIndex().filterNot { it.id == id }
-        writeIndex(next)
-    }
-
-    fun renameSession(id: String, title: String) {
-        val session = loadSession(id) ?: return
-        saveSession(session.copy(title = title.ifBlank { "New chat" }, updatedAt = System.currentTimeMillis()))
+        runCatching { writeTextAtomic(sessionFile(clean.id), json.encodeToString(clean)) }
+        upsertIndexLocked(clean.toMeta())
     }
 
     fun load(): List<ChatMessage> {
@@ -101,34 +131,34 @@ class ChatStore(context: Context) {
 
     private fun sessionFile(id: String): File = File(root, "$id.json")
 
-    private fun readIndex(): List<ChatSessionMeta> {
-        if (!indexFile.exists()) return rebuildIndex()
+    private fun readIndexLocked(): List<ChatSessionMeta> {
+        if (!indexFile.exists()) return rebuildIndexLocked()
         return runCatching { json.decodeFromString<List<ChatSessionMeta>>(indexFile.readText()) }
-            .getOrElse { rebuildIndex() }
+            .getOrElse { rebuildIndexLocked() }
     }
 
-    private fun writeIndex(metas: List<ChatSessionMeta>) {
-        runCatching { indexFile.writeText(json.encodeToString(metas.sortedByDescending { it.updatedAt })) }
+    private fun writeIndexLocked(metas: List<ChatSessionMeta>) {
+        runCatching { writeTextAtomic(indexFile, json.encodeToString(metas.sortedByDescending { it.updatedAt })) }
     }
 
-    private fun upsertIndex(meta: ChatSessionMeta) {
-        val next = readIndex().filterNot { it.id == meta.id } + meta
-        writeIndex(next)
+    private fun upsertIndexLocked(meta: ChatSessionMeta) {
+        val next = readIndexLocked().filterNot { it.id == meta.id } + meta
+        writeIndexLocked(next)
     }
 
-    private fun rebuildIndex(): List<ChatSessionMeta> {
+    private fun rebuildIndexLocked(): List<ChatSessionMeta> {
         val metas = root.listFiles()
             ?.filter { it.isFile && it.extension == "json" && it.name != "index.json" }
             ?.mapNotNull { f -> runCatching { json.decodeFromString<ChatSession>(f.readText()).toMeta() }.getOrNull() }
             ?.sortedByDescending { it.updatedAt }
             .orEmpty()
-        if (metas.isNotEmpty()) writeIndex(metas)
+        if (metas.isNotEmpty()) writeIndexLocked(metas)
         return metas
     }
 
-    private fun migrateLegacyIfNeeded() {
+    private fun migrateLegacyIfNeededLocked() {
         if (!legacyFile.exists()) return
-        val existing = readIndex()
+        val existing = readIndexLocked()
         if (existing.isNotEmpty()) {
             runCatching { legacyFile.delete() }
             return
@@ -136,7 +166,7 @@ class ChatStore(context: Context) {
         val messages = runCatching { json.decodeFromString<List<ChatMessage>>(legacyFile.readText()) }.getOrElse { emptyList() }
         if (messages.isNotEmpty()) {
             val now = System.currentTimeMillis()
-            saveSession(
+            saveSessionLocked(
                 ChatSession(
                     id = UUID.randomUUID().toString(),
                     title = deriveTitle(messages),

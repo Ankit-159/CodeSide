@@ -6,6 +6,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- usesCleartextTraffic is enabled to support user-configured HTTP providers/endpoints on trusted networks. -->
     <application
         android:name=".CodeSideApplication"
         android:allowBackup="false"

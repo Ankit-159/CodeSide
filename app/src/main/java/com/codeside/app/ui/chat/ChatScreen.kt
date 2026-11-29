@@ -91,6 +91,7 @@ fun ChatScreen(onOpenDrawer: () -> Unit = {}, vm: ChatViewModel = viewModel(), s
     val historySheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = androidx.compose.ui.platform.LocalContext.current
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val snackbarHostState = remember { androidx.compose.material3.SnackbarHostState() }
     val attachLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -99,8 +100,10 @@ fun ChatScreen(onOpenDrawer: () -> Unit = {}, vm: ChatViewModel = viewModel(), s
                 val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText().take(12000) }.orEmpty()
                 if (text.isNotBlank()) {
                     val block = "\n\nAttached file: $name\n```\n$text\n```\n"
-                    val current = vm.uiState.value.input
-                    vm.onInputChange((current + block).trimStart())
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        val current = vm.uiState.value.input
+                        vm.onInputChange((current + block).trimStart())
+                    }
                 }
             }
         }
@@ -138,6 +141,7 @@ fun ChatScreen(onOpenDrawer: () -> Unit = {}, vm: ChatViewModel = viewModel(), s
                 windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
             )
         },
+        snackbarHost = { androidx.compose.material3.SnackbarHost(snackbarHostState) },
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
     ) { padding ->
         Column(
@@ -305,6 +309,7 @@ fun ChatScreen(onOpenDrawer: () -> Unit = {}, vm: ChatViewModel = viewModel(), s
                                     IconButton(onClick = {
                                         vm.exportSessionMarkdown(session.id) { md ->
                                             clipboard.setText(androidx.compose.ui.text.AnnotatedString(md))
+                                            scope.launch { snackbarHostState.showSnackbar("Chat exported to clipboard") }
                                         }
                                     }) {
                                         Icon(Icons.Default.Share, contentDescription = "Export chat")

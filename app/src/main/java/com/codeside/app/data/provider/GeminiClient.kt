@@ -47,26 +47,40 @@ class GeminiClient(
             }
             put("tools", buildJsonArray { add(buildJsonObject { put("functionDeclarations", defaultTools()) }) })
             put("contents", buildJsonArray {
-                messages.filter { it.role != ChatRole.SYSTEM }.forEach { msg ->
-                    add(buildJsonObject {
-                        when (msg.role) {
-                            ChatRole.TOOL -> {
+                val filtered = messages.filter { it.role != ChatRole.SYSTEM }
+                var i = 0
+                while (i < filtered.size) {
+                    val msg = filtered[i]
+                    when (msg.role) {
+                        ChatRole.TOOL -> {
+                            val toolMsgs = mutableListOf<ChatMessage>()
+                            while (i < filtered.size && filtered[i].role == ChatRole.TOOL) {
+                                toolMsgs += filtered[i]
+                                i++
+                            }
+                            add(buildJsonObject {
                                 put("role", "user")
                                 put("parts", buildJsonArray {
-                                    add(buildJsonObject {
-                                        put("functionResponse", buildJsonObject {
-                                            put("name", msg.toolName ?: "tool")
-                                            put("response", buildJsonObject { put("output", msg.content) })
+                                    toolMsgs.forEach { tm ->
+                                        add(buildJsonObject {
+                                            put("functionResponse", buildJsonObject {
+                                                put("name", tm.toolName ?: "tool")
+                                                put("response", buildJsonObject { put("output", tm.content) })
+                                            })
                                         })
-                                    })
+                                    }
                                 })
-                            }
-                            ChatRole.ASSISTANT -> {
+                            })
+                            continue
+                        }
+                        ChatRole.ASSISTANT -> {
+                            add(buildJsonObject {
                                 put("role", "model")
                                 put("parts", buildJsonArray {
                                     if (msg.content.isNotBlank()) add(buildJsonObject { put("text", msg.content) })
                                     msg.toolCalls.forEach { tc ->
                                         add(buildJsonObject {
+                                            tc.thoughtSignature?.takeIf { it.isNotBlank() }?.let { put("thoughtSignature", it) }
                                             put("functionCall", buildJsonObject {
                                                 put("name", tc.name)
                                                 put("args", runCatching { json.parseToJsonElement(tc.arguments) }.getOrElse { buildJsonObject {} })
@@ -74,13 +88,16 @@ class GeminiClient(
                                         })
                                     }
                                 })
-                            }
-                            else -> {
+                            })
+                        }
+                        else -> {
+                            add(buildJsonObject {
                                 put("role", "user")
                                 put("parts", buildJsonArray { add(buildJsonObject { put("text", msg.content) }) })
-                            }
+                            })
                         }
-                    })
+                    }
+                    i++
                 }
             })
         }
@@ -135,7 +152,16 @@ class GeminiClient(
             if (fc != null) {
                 val name = fc["name"]?.jsonPrimitive?.contentOrNull ?: "tool"
                 val args = fc["args"]?.toString() ?: "{}"
-                onEvent(ProviderEvent.ToolCall(id = "call_${System.nanoTime()}", name = name, arguments = args))
+                val thoughtSignature = part["thoughtSignature"]?.jsonPrimitive?.contentOrNull
+                    ?: part["thought_signature"]?.jsonPrimitive?.contentOrNull
+                onEvent(
+                    ProviderEvent.ToolCall(
+                        id = "call_${System.nanoTime()}",
+                        name = name,
+                        arguments = args,
+                        thoughtSignature = thoughtSignature,
+                    )
+                )
             }
         }
     }
@@ -154,6 +180,7 @@ class GeminiClient(
         }
         tool("run_command", "Run a shell command in the app terminal environment", buildJsonObject {
             put("command", buildJsonObject { put("type", "string"); put("description", "Shell command to run") })
+            put("cwd", buildJsonObject { put("type", "string"); put("description", "Optional workspace-relative working directory") })
         }, listOf("command"))
         tool("read_file", "Read a file from the workspace", buildJsonObject { put("path", buildJsonObject { put("type", "string") }) }, listOf("path"))
         tool("write_file", "Write content to a file in the workspace", buildJsonObject {

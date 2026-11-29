@@ -138,7 +138,8 @@ class OpenAiCompatibleClient(
                 }
             })
             put("tools", defaultTools())
-            extra.forEach { (k, v) -> put(k, v) }
+            val protectedKeys = setOf("model", "stream", "messages", "tools")
+            extra.forEach { (k, v) -> if (k !in protectedKeys) put(k, v) }
         }
     }
 
@@ -160,9 +161,9 @@ class OpenAiCompatibleClient(
             val obj = el.jsonObject
             val idx = obj["index"]?.jsonPrimitive?.intOrNull ?: 0
             val b = toolCalls.getOrPut(idx) { ToolCallBuilder() }
-            obj["id"]?.jsonPrimitive?.contentOrNull?.let { b.id = it }
+            obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { b.id = it }
             val fn = obj["function"]?.jsonObject
-            fn?.get("name")?.jsonPrimitive?.contentOrNull?.let { b.name = it }
+            fn?.get("name")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { b.name = it }
             fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { b.arguments.append(it) }
         }
     }
@@ -184,6 +185,7 @@ class OpenAiCompatibleClient(
         }
         tool("run_command", "Run a shell command in the app terminal environment", buildJsonObject {
             put("command", buildJsonObject { put("type", "string"); put("description", "Shell command to run") })
+            put("cwd", buildJsonObject { put("type", "string"); put("description", "Optional workspace-relative working directory") })
         }, listOf("command"))
         tool("read_file", "Read a file from the workspace", buildJsonObject {
             put("path", buildJsonObject { put("type", "string") })

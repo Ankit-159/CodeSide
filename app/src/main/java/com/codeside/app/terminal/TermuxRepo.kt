@@ -4,7 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.BufferedReader
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.IOException
 import java.util.zip.GZIPInputStream
 
@@ -22,12 +22,25 @@ class TermuxRepo(
                 androidAbi.contains("x86") -> "i686"
                 else -> androidAbi
             }
-            val packagesUrl = "$baseUrl/dists/stable/main/binary-$arch/Packages"
-            val body = fetchText(packagesUrl)
+            val basePackagesUrl = "$baseUrl/dists/stable/main/binary-$arch/Packages"
+            val body = fetchPackages(basePackagesUrl)
             val filename = parseFilename(body, packageName)
-                ?: throw IOException("Package '$packageName' not found in $packagesUrl")
+                ?: throw IOException("Package '$packageName' not found in $basePackagesUrl(.gz/.xz)")
             "$baseUrl/$filename"
         }
+    }
+
+    private fun fetchPackages(baseUrl: String): String {
+        val candidates = listOf("$baseUrl.gz", "$baseUrl.xz", baseUrl)
+        var lastError: Throwable? = null
+        for (url in candidates) {
+            try {
+                return fetchText(url)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw IOException("Failed to fetch Packages index", lastError)
     }
 
     private fun fetchText(url: String): String {
@@ -35,7 +48,13 @@ class TermuxRepo(
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} for $url")
             val body = resp.body ?: throw IOException("Empty response: $url")
-            return body.string()
+            val bytes = body.bytes()
+            val decoded = when {
+                url.endsWith(".gz") -> GZIPInputStream(bytes.inputStream()).bufferedReader().use { it.readText() }
+                url.endsWith(".xz") -> XZCompressorInputStream(bytes.inputStream()).bufferedReader().use { it.readText() }
+                else -> bytes.toString(Charsets.UTF_8)
+            }
+            return decoded
         }
     }
 

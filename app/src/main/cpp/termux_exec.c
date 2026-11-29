@@ -20,26 +20,28 @@ static const char *get_env(const char *key, const char *fallback) {
 }
 
 static char *rewrite_path(const char *path) {
-    if (!path) return NULL;
+    if (!path || !path[0]) return NULL;
     const char *prefix = get_env("PREFIX", NULL);
     const char *home = get_env("HOME", NULL);
 
-    if (prefix && starts_with(path, TERMUX_PREFIX)) {
-        size_t tailLen = strlen(path) - strlen(TERMUX_PREFIX);
+    if (prefix && prefix[0] && starts_with(path, TERMUX_PREFIX)) {
+        size_t prefixLen = strlen(TERMUX_PREFIX);
+        size_t tailLen = strlen(path) - prefixLen;
         size_t outLen = strlen(prefix) + tailLen + 1;
         char *out = (char *)malloc(outLen);
         if (!out) return NULL;
         strcpy(out, prefix);
-        strcat(out, path + strlen(TERMUX_PREFIX));
+        strcat(out, path + prefixLen);
         return out;
     }
-    if (home && starts_with(path, TERMUX_HOME)) {
-        size_t tailLen = strlen(path) - strlen(TERMUX_HOME);
+    if (home && home[0] && starts_with(path, TERMUX_HOME)) {
+        size_t homeLen = strlen(TERMUX_HOME);
+        size_t tailLen = strlen(path) - homeLen;
         size_t outLen = strlen(home) + tailLen + 1;
         char *out = (char *)malloc(outLen);
         if (!out) return NULL;
         strcpy(out, home);
-        strcat(out, path + strlen(TERMUX_HOME));
+        strcat(out, path + homeLen);
         return out;
     }
     return NULL;
@@ -51,7 +53,10 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     if (!real_execve) { errno = ENOSYS; return -1; }
 
     char *rewritten = rewrite_path(pathname);
-    int rc = real_execve(rewritten ? rewritten : pathname, argv, envp);
+    const char *target = (rewritten && rewritten[0]) ? rewritten : pathname;
+    int rc = real_execve(target, argv, envp);
+    int savedErrno = errno;
     free(rewritten);
+    errno = savedErrno;
     return rc;
 }

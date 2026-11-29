@@ -14,10 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -48,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.codeside.app.CodeSideApplication
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
@@ -63,95 +62,77 @@ fun TerminalScreen(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel = viewMo
     }
 }
 
-private data class TermTab(val id: String = java.util.UUID.randomUUID().toString(), val title: String, var session: TerminalSession? = null)
-
 @Composable
 private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel = viewModel()) {
-    val termState by vm.uiState.collectAsStateWithLifecycle()
+    val state by vm.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var terminalView by remember { mutableStateOf<TerminalView?>(null) }
     var showInstall by remember { mutableStateOf(false) }
     var bootstrapUrl by remember { mutableStateOf("") }
-    val tabs = remember { androidx.compose.runtime.mutableStateListOf<TermTab>() }
-    var activeTabId by remember { mutableStateOf<String?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var terminalView by remember { mutableStateOf<TerminalView?>(null) }
     var showMenu by remember { mutableStateOf(false) }
     var showLog by remember { mutableStateOf(false) }
     var ctrlOn by remember { mutableStateOf(false) }
     var altOn by remember { mutableStateOf(false) }
     var userStopped by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    val termEnv = remember { com.codeside.app.terminal.TerminalEnvironment(context.applicationContext) }
-    var bootstrapped by remember { mutableStateOf(termEnv.isPrefixBootstrapped()) }
-    var allowSystemShell by remember { mutableStateOf(false) }
-    val activeTab = tabs.firstOrNull { it.id == activeTabId }
-    val session = activeTab?.session
 
-    fun startSession(view: TerminalView, tabId: String? = activeTabId) {
-        try {
-            val tab = tabs.firstOrNull { it.id == tabId } ?: run {
-                val t = TermTab(title = "Session ${tabs.size + 1}")
-                tabs.add(t)
-                activeTabId = t.id
-                t
+    val activeTabId = state.activeTabId ?: state.tabs.firstOrNull()?.id
+    val activeTab = state.tabs.firstOrNull { it.id == activeTabId }
+    val activeSession = activeTabId?.let { vm.getTermuxSession(it) }
+
+    LaunchedEffect(Unit) {
+        vm.ensureActiveTab()
+        vm.refreshBootstrapState()
+    }
+
+    fun createClient(tabId: String, view: TerminalView): TerminalSessionClient {
+        return object : TerminalSessionClient {
+            override fun onTextChanged(changedSession: TerminalSession) { view.onScreenUpdated() }
+            override fun onTitleChanged(changedSession: TerminalSession) {}
+            override fun onSessionFinished(finishedSession: TerminalSession) {
+                view.post { vm.onTermuxSessionFinished(tabId) }
             }
-            tab.session?.finishIfRunning()
-            val app = context.applicationContext as CodeSideApplication
-            val env = com.codeside.app.terminal.TerminalEnvironment(app)
-            env.ensureDirectories()
-            com.codeside.app.util.AppLog.log("Terminal", "startSession shell=${env.shellPath()} prefix=${env.prefixDir}")
-            val client = object : TerminalSessionClient {
-                override fun onTextChanged(changedSession: TerminalSession) { view.onScreenUpdated() }
-                override fun onTitleChanged(changedSession: TerminalSession) {}
-                override fun onSessionFinished(finishedSession: TerminalSession) {
-                    view.post { tab.session = null }
-                }
-                override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
-                    if (text.isNullOrEmpty()) return
-                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("terminal", text))
-                }
-                override fun onPasteTextFromClipboard(session: TerminalSession) {
-                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                    val clip = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                    if (!clip.isNullOrEmpty()) session.write(clip)
-                }
-                override fun onBell(session: TerminalSession) {}
-                override fun onColorsChanged(session: TerminalSession) {}
-                override fun onTerminalCursorStateChange(state: Boolean) {}
-                override fun getTerminalCursorStyle(): Int? = null
-                override fun logError(tag: String?, message: String?) {}
-                override fun logWarn(tag: String?, message: String?) {}
-                override fun logInfo(tag: String?, message: String?) {}
-                override fun logDebug(tag: String?, message: String?) {}
-                override fun logVerbose(tag: String?, message: String?) {}
-                override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
-                override fun logStackTrace(tag: String?, e: Exception?) {}
+            override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {
+                if (text.isNullOrEmpty()) return
+                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("terminal", text))
             }
-            val s = TerminalSession(
-                env.shellPath(),
-                env.homeDir.absolutePath,
-                arrayOf<String>(),
-                env.buildEnv(),
-                2000,
-                client,
-            )
-            view.attachSession(s)
-            tab.session = s
-            activeTabId = tab.id
-            error = null
-            view.requestFocus()
-            com.codeside.app.util.AppLog.log("Terminal", "session started")
-        } catch (t: Throwable) {
-            error = t.message ?: "Failed to start terminal"
-            com.codeside.app.util.AppLog.logThrowable("Terminal", "startSession failed", t)
+            override fun onPasteTextFromClipboard(session: TerminalSession) {
+                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val clip = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (!clip.isNullOrEmpty()) session.write(clip)
+            }
+            override fun onBell(session: TerminalSession) {}
+            override fun onColorsChanged(session: TerminalSession) {}
+            override fun onTerminalCursorStateChange(state: Boolean) {}
+            override fun getTerminalCursorStyle(): Int? = null
+            override fun logError(tag: String?, message: String?) {}
+            override fun logWarn(tag: String?, message: String?) {}
+            override fun logInfo(tag: String?, message: String?) {}
+            override fun logDebug(tag: String?, message: String?) {}
+            override fun logVerbose(tag: String?, message: String?) {}
+            override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {}
+            override fun logStackTrace(tag: String?, e: Exception?) {}
         }
     }
 
-    fun switchToTab(view: TerminalView, id: String) {
-        activeTabId = id
-        val t = tabs.firstOrNull { it.id == id } ?: return
-        val s = t.session
-        if (s != null) view.attachSession(s) else startSession(view, id)
+    fun ensureSession(view: TerminalView, tabId: String) {
+        val existing = vm.getTermuxSession(tabId)
+        if (existing != null) {
+            view.attachSession(existing)
+            return
+        }
+        val session = vm.createTermuxSession(tabId, createClient(tabId, view)) ?: return
+        view.attachSession(session)
+        view.requestFocus()
+    }
+
+    LaunchedEffect(terminalView, activeTabId, userStopped, state.bootstrapped, state.allowSystemShell, state.tabs.size) {
+        val view = terminalView ?: return@LaunchedEffect
+        val tabId = activeTabId ?: vm.ensureActiveTab()
+        if (userStopped) return@LaunchedEffect
+        if (!state.bootstrapped && !state.allowSystemShell) return@LaunchedEffect
+        val session = vm.getTermuxSession(tabId)
+        if (session == null) ensureSession(view, tabId) else view.attachSession(session)
     }
 
     if (showInstall) {
@@ -182,8 +163,8 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
             onDismissRequest = { showLog = false },
             title = { Text("System log") },
             text = {
-                androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                    items(termState.lines.takeLast(200)) { line ->
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                    items(state.systemLines.takeLast(200)) { line ->
                         Text(line, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
                     }
                 }
@@ -192,56 +173,71 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
         )
     }
 
-    LaunchedEffect(termState.lines.size) { bootstrapped = termEnv.isPrefixBootstrapped() }
-
-    LaunchedEffect(terminalView, session, userStopped, bootstrapped, allowSystemShell) {
-        val v = terminalView ?: return@LaunchedEffect
-        if (session == null && !userStopped && (bootstrapped || allowSystemShell)) startSession(v)
-    }
-
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onOpenDrawer) { Icon(Icons.Default.Menu, contentDescription = "Menu") }
-            Text(if (tabs.size > 1) "Terminal · ${activeTab?.title ?: ""}" else "Terminal", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text(
+                if (state.tabs.size > 1) "Terminal · ${activeTab?.title ?: ""}" else "Terminal",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
             Box {
                 IconButton(onClick = { showMenu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More") }
                 DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                     DropdownMenuItem(text = { Text("New session") }, onClick = {
-                        showMenu = false; userStopped = false
-                        val t = TermTab(title = "Session ${tabs.size + 1}")
-                        tabs.add(t)
-                        activeTabId = t.id
-                        terminalView?.let { startSession(it, t.id) }
+                        showMenu = false
+                        userStopped = false
+                        val id = vm.newTab()
+                        vm.switchTab(id)
+                        terminalView?.let { ensureSession(it, id) }
                     })
-                    if (tabs.size > 1) {
+                    if (state.tabs.size > 1) {
                         DropdownMenuItem(text = { Text("Next session") }, onClick = {
                             showMenu = false
-                            val idx = tabs.indexOfFirst { it.id == activeTabId }
-                            val next = tabs[(idx + 1).coerceAtLeast(0) % tabs.size]
-                            terminalView?.let { switchToTab(it, next.id) }
+                            val idx = state.tabs.indexOfFirst { it.id == activeTabId }.coerceAtLeast(0)
+                            val next = state.tabs[(idx + 1) % state.tabs.size]
+                            vm.switchTab(next.id)
+                            terminalView?.let { ensureSession(it, next.id) }
                         })
                         DropdownMenuItem(text = { Text("Close session") }, onClick = {
                             showMenu = false
-                            val idx = tabs.indexOfFirst { it.id == activeTabId }
-                            tabs.firstOrNull { it.id == activeTabId }?.session?.finishIfRunning()
-                            if (idx >= 0) tabs.removeAt(idx)
-                            val next = tabs.lastOrNull()
-                            activeTabId = next?.id
-                            terminalView?.let { v -> if (next != null) switchToTab(v, next.id) }
+                            val id = activeTabId ?: return@DropdownMenuItem
+                            vm.closeTab(id)
+                            val next = vm.uiState.value.activeTabId ?: vm.ensureActiveTab()
+                            vm.switchTab(next)
+                            terminalView?.let { ensureSession(it, next) }
                         })
                     }
-                    DropdownMenuItem(text = { Text("Restart") }, onClick = { showMenu = false; userStopped = false; terminalView?.let { startSession(it) } })
-                    DropdownMenuItem(text = { Text("Stop") }, onClick = { showMenu = false; userStopped = true; activeTab?.session?.finishIfRunning(); activeTab?.session = null })
+                    DropdownMenuItem(text = { Text("Restart") }, onClick = {
+                        showMenu = false
+                        userStopped = false
+                        val id = activeTabId ?: vm.ensureActiveTab()
+                        runCatching { vm.getTermuxSession(id)?.finishIfRunning() }
+                        vm.onTermuxSessionFinished(id)
+                        terminalView?.let { ensureSession(it, id) }
+                    })
+                    DropdownMenuItem(text = { Text("Stop") }, onClick = {
+                        showMenu = false
+                        userStopped = true
+                        val id = activeTabId ?: return@DropdownMenuItem
+                        runCatching { vm.getTermuxSession(id)?.finishIfRunning() }
+                        vm.onTermuxSessionFinished(id)
+                    })
                     DropdownMenuItem(text = { Text("Bootstrap") }, onClick = { showMenu = false; vm.bootstrap() })
-                    DropdownMenuItem(text = { Text("Install") }, onClick = { showMenu = false; if (bootstrapUrl.isBlank()) bootstrapUrl = vm.currentBootstrapUrl(); showInstall = true })
+                    DropdownMenuItem(text = { Text("Install") }, onClick = {
+                        showMenu = false
+                        if (bootstrapUrl.isBlank()) bootstrapUrl = vm.currentBootstrapUrl()
+                        showInstall = true
+                    })
                     DropdownMenuItem(text = { Text("System log") }, onClick = { showMenu = false; showLog = true })
                 }
             }
         }
 
+        val error = state.status
         if (error != null) {
             Text(
                 "Terminal error: $error",
@@ -250,8 +246,6 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             )
         }
-
-
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
             AndroidView(
@@ -297,7 +291,8 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
                 },
                 update = { view -> terminalView = view.terminalView },
             )
-            if (session == null) {
+
+            if (activeSession == null) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -306,7 +301,7 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    if (!bootstrapped && !allowSystemShell) {
+                    if (!state.bootstrapped && !state.allowSystemShell) {
                         Text("Bootstrap required", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             "Install a bootstrap ZIP to get pkg/apt and a working environment. Without it, many commands may be missing or fail with permission errors.",
@@ -319,7 +314,10 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
                                 if (bootstrapUrl.isBlank()) bootstrapUrl = vm.currentBootstrapUrl()
                                 showInstall = true
                             }) { Text("Install bootstrap") }
-                            androidx.compose.material3.OutlinedButton(onClick = { allowSystemShell = true }) { Text("Use system shell") }
+                            androidx.compose.material3.OutlinedButton(onClick = {
+                                vm.setAllowSystemShell(true)
+                                userStopped = false
+                            }) { Text("Use system shell") }
                         }
                     } else {
                         Text(
@@ -343,12 +341,12 @@ private fun TermuxTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
             altOn = altOn,
             onCtrl = { ctrlOn = !ctrlOn },
             onAlt = { altOn = !altOn },
-            onKey = { seq -> session?.write(seq) },
+            onKey = { seq -> vm.sendRaw(seq) },
         )
     }
 
     DisposableEffect(Unit) {
-        onDispose { tabs.forEach { it.session?.finishIfRunning() } }
+        onDispose { terminalView?.let { it.onScreenUpdated() } }
     }
 }
 
@@ -363,9 +361,14 @@ private fun LegacyTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
     var ctrlOn by remember { mutableStateOf(false) }
     var altOn by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state.lines.size) {
-        if (state.lines.isNotEmpty()) listState.animateScrollToItem(state.lines.lastIndex)
+    LaunchedEffect(Unit) { vm.ensureActiveTab() }
+
+    LaunchedEffect(state.legacyLines.size) {
+        if (state.legacyLines.isNotEmpty()) listState.animateScrollToItem(state.legacyLines.lastIndex)
     }
+
+    val activeTabId = state.activeTabId
+    val activeRunning = state.tabs.firstOrNull { it.id == activeTabId }?.running == true
 
     if (showInstall) {
         AlertDialog(
@@ -395,8 +398,8 @@ private fun LegacyTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
             onDismissRequest = { showLog = false },
             title = { Text("System log") },
             text = {
-                androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                    items(state.lines.takeLast(200)) { line ->
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                    items(state.systemLines.takeLast(200)) { line ->
                         Text(line, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
                     }
                 }
@@ -415,10 +418,23 @@ private fun LegacyTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
             Box {
                 IconButton(onClick = { showMenu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More") }
                 DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                    DropdownMenuItem(text = { Text(if (state.running) "Stop" else "Start") }, onClick = { showMenu = false; if (state.running) vm.stop() else vm.start() })
+                    DropdownMenuItem(text = { Text(if (activeRunning) "Stop" else "Start") }, onClick = {
+                        showMenu = false
+                        if (activeRunning) vm.stopLegacy() else vm.startLegacy()
+                    })
+                    DropdownMenuItem(text = { Text("New session") }, onClick = {
+                        showMenu = false
+                        val id = vm.newTab()
+                        vm.switchTab(id)
+                        vm.startLegacy(id)
+                    })
                     DropdownMenuItem(text = { Text("Bootstrap") }, onClick = { showMenu = false; vm.bootstrap() })
-                    DropdownMenuItem(text = { Text("Install") }, onClick = { showMenu = false; if (bootstrapUrl.isBlank()) bootstrapUrl = vm.currentBootstrapUrl(); showInstall = true })
-                    DropdownMenuItem(text = { Text("Clear") }, onClick = { showMenu = false; vm.clear() })
+                    DropdownMenuItem(text = { Text("Install") }, onClick = {
+                        showMenu = false
+                        if (bootstrapUrl.isBlank()) bootstrapUrl = vm.currentBootstrapUrl()
+                        showInstall = true
+                    })
+                    DropdownMenuItem(text = { Text("Clear") }, onClick = { showMenu = false; vm.clearLegacy() })
                     DropdownMenuItem(text = { Text("System log") }, onClick = { showMenu = false; showLog = true })
                 }
             }
@@ -427,16 +443,17 @@ private fun LegacyTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
         ) {
-            items(state.lines) { line ->
+            items(state.legacyLines) { line ->
                 Text(
-                    text = ansiToAnnotatedString(line, MaterialTheme.colorScheme.onBackground),
+                    text = line,
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onBackground,
                 )
             }
         }
-        Row(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
-                value = state.input,
+                value = state.legacyInput,
                 onValueChange = vm::onInputChange,
                 modifier = Modifier.weight(1f),
                 placeholder = { Text("Command") },
@@ -444,7 +461,7 @@ private fun LegacyTerminal(onOpenDrawer: () -> Unit = {}, vm: TerminalViewModel 
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { vm.sendInput() }),
             )
-            TextButton(onClick = { vm.sendInput() }, enabled = state.running) { Text("Send") }
+            TextButton(onClick = { vm.sendInput() }, enabled = activeRunning) { Text("Send") }
         }
         TerminalExtraKeys(
             ctrlOn = ctrlOn,

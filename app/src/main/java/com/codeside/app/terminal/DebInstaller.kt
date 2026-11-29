@@ -23,10 +23,13 @@ class DebInstaller(private val env: TerminalEnvironment) {
         runCatching {
             env.ensureDirectories()
             val tmp = File(env.tmpDir, "pkg-${System.currentTimeMillis()}.deb")
-            download(url, tmp)
-            val extracted = installDeb(tmp)
-            tmp.delete()
-            "Installed $extracted entries from $url"
+            try {
+                download(url, tmp)
+                val extracted = installDeb(tmp)
+                "Installed $extracted entries from $url"
+            } finally {
+                runCatching { tmp.delete() }
+            }
         }
     }
 
@@ -96,8 +99,14 @@ class DebInstaller(private val env: TerminalEnvironment) {
             out.parentFile?.mkdirs()
             val target = safeResolve(prefix, entry.linkName.removePrefix("./").removePrefix("/"))
             try { if (out.exists()) out.delete() } catch (_: Throwable) {}
-            try { java.nio.file.Files.createLink(out.toPath(), target.toPath()) } catch (_: Throwable) {
-                try { target.copyTo(out, overwrite = true) } catch (_: Throwable) {}
+            try {
+                android.system.Os.link(target.absolutePath, out.absolutePath)
+            } catch (_: Throwable) {
+                try {
+                    java.nio.file.Files.createLink(out.toPath(), target.toPath())
+                } catch (_: Throwable) {
+                    try { target.copyTo(out, overwrite = true) } catch (_: Throwable) {}
+                }
             }
             return
         }

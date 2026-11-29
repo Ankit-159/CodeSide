@@ -140,7 +140,7 @@ class BootstrapManager(private val context: Context) {
     private fun safeResolve(base: File, name: String): File {
         val target = File(base, name).canonicalFile
         val baseCanon = base.canonicalFile
-        if (!target.path.startsWith(baseCanon.path)) {
+        if (target.path != baseCanon.path && !target.path.startsWith(baseCanon.path + File.separator)) {
             throw IOException("Unsafe zip entry: $name")
         }
         return target

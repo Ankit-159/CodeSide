@@ -12,6 +12,7 @@ enum class ToolCardState { RUNNING, DONE, ERROR }
 @Serializable
 data class ToolCard(
     val id: String = UUID.randomUUID().toString(),
+    val toolCallId: String = "",
     val title: String,
     val detail: String = "",
     val state: ToolCardState = ToolCardState.RUNNING,
@@ -23,6 +24,7 @@ data class ToolCallInfo(
     val id: String,
     val name: String,
     val arguments: String,
+    val thoughtSignature: String? = null,
 )
 
 @Serializable

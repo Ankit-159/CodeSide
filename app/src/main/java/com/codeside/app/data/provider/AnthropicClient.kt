@@ -45,20 +45,33 @@ class AnthropicClient(
             system?.let { put("system", it) }
             put("tools", defaultTools())
             put("messages", buildJsonArray {
-                messages.filter { it.role != ChatRole.SYSTEM }.forEach { msg ->
-                    add(buildJsonObject {
-                        when (msg.role) {
-                            ChatRole.TOOL -> {
+                val filtered = messages.filter { it.role != ChatRole.SYSTEM }
+                var i = 0
+                while (i < filtered.size) {
+                    val msg = filtered[i]
+                    when (msg.role) {
+                        ChatRole.TOOL -> {
+                            val toolMsgs = mutableListOf<ChatMessage>()
+                            while (i < filtered.size && filtered[i].role == ChatRole.TOOL) {
+                                toolMsgs += filtered[i]
+                                i++
+                            }
+                            add(buildJsonObject {
                                 put("role", "user")
                                 put("content", buildJsonArray {
-                                    add(buildJsonObject {
-                                        put("type", "tool_result")
-                                        put("tool_use_id", msg.toolCallId ?: "")
-                                        put("content", msg.content)
-                                    })
+                                    toolMsgs.forEach { tm ->
+                                        add(buildJsonObject {
+                                            put("type", "tool_result")
+                                            put("tool_use_id", tm.toolCallId ?: "")
+                                            put("content", tm.content)
+                                        })
+                                    }
                                 })
-                            }
-                            ChatRole.ASSISTANT -> {
+                            })
+                            continue
+                        }
+                        ChatRole.ASSISTANT -> {
+                            add(buildJsonObject {
                                 put("role", "assistant")
                                 if (msg.toolCalls.isNotEmpty()) {
                                     put("content", buildJsonArray {
@@ -75,13 +88,16 @@ class AnthropicClient(
                                 } else {
                                     put("content", msg.content)
                                 }
-                            }
-                            else -> {
+                            })
+                        }
+                        else -> {
+                            add(buildJsonObject {
                                 put("role", "user")
                                 put("content", msg.content)
-                            }
+                            })
                         }
-                    })
+                    }
+                    i++
                 }
             })
         }
@@ -179,6 +195,7 @@ class AnthropicClient(
         }
         tool("run_command", "Run a shell command in the app terminal environment", buildJsonObject {
             put("command", buildJsonObject { put("type", "string"); put("description", "Shell command to run") })
+            put("cwd", buildJsonObject { put("type", "string"); put("description", "Optional workspace-relative working directory") })
         }, listOf("command"))
         tool("read_file", "Read a file from the workspace", buildJsonObject { put("path", buildJsonObject { put("type", "string") }) }, listOf("path"))
         tool("write_file", "Write content to a file in the workspace", buildJsonObject {

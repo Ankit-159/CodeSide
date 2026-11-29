@@ -45,9 +45,11 @@ class AgentTools(context: Context) {
         val file = workspace.resolve(path)
         if (!file.exists() || !file.isFile) return ToolResult(false, "File not found: $path")
         val text = file.readText()
-        val idx = text.indexOf(oldString)
-        if (idx < 0) return ToolResult(false, "oldString not found in $path")
-        val updated = text.replaceFirst(oldString, newString)
+        val first = text.indexOf(oldString)
+        if (first < 0) return ToolResult(false, "oldString not found in $path")
+        val second = text.indexOf(oldString, first + oldString.length)
+        if (second >= 0) return ToolResult(false, "oldString matches multiple locations in $path; provide a more specific match")
+        val updated = text.substring(0, first) + newString + text.substring(first + oldString.length)
         file.writeText(updated)
         ToolResult(true, "Edited ${workspace.relative(file)}")
     }.getOrElse { ToolResult(false, it.message ?: "edit_file failed") }
@@ -71,10 +73,14 @@ class AgentTools(context: Context) {
         ToolResult(true, hits.joinToString("\n").ifBlank { "No matches" })
     }.getOrElse { ToolResult(false, it.message ?: "search failed") }
 
-    fun runCommand(command: String, timeoutSeconds: Long = 30): ToolResult = runCatching {
+    fun runCommand(command: String, timeoutSeconds: Long = 30, cwd: String = "."): ToolResult = runCatching {
+        if (command.isBlank()) return ToolResult(false, "command is required")
         env.ensureDirectories()
+        val workDir = workspace.resolve(cwd.ifBlank { "." })
+        if (!workDir.exists() || !workDir.isDirectory) return ToolResult(false, "Invalid cwd: $cwd")
+
         val pb = ProcessBuilder(env.shellPath(), "-c", command)
-        pb.directory(env.homeDir)
+        pb.directory(workDir)
         pb.redirectErrorStream(true)
         val envMap = pb.environment()
         env.buildEnv().forEach { entry ->
@@ -82,12 +88,35 @@ class AgentTools(context: Context) {
             if (idx > 0) envMap[entry.substring(0, idx)] = entry.substring(idx + 1)
         }
         val proc = pb.start()
+        val outBuf = StringBuilder()
+        val limit = 200_000
+        val readerThread = Thread {
+            try {
+                proc.inputStream.bufferedReader().use { reader ->
+                    val chunk = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(chunk)
+                        if (n < 0) break
+                        if (outBuf.length < limit) {
+                            outBuf.append(chunk, 0, minOf(n, limit - outBuf.length))
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
         val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
         if (!finished) {
-            proc.destroyForcibly()
-            return ToolResult(false, "Command timed out after ${timeoutSeconds}s")
+            proc.destroy()
+            if (!proc.waitFor(2, TimeUnit.SECONDS)) proc.destroyForcibly()
+            readerThread.join(1000)
+            val out = outBuf.toString()
+            val text = if (out.isBlank()) "(no output)" else out + "\n...[timed out after ${timeoutSeconds}s]"
+            return ToolResult(false, text.take(200_000))
         }
-        val out = proc.inputStream.bufferedReader().readText()
+        readerThread.join(2000)
+        val out = outBuf.toString()
         val code = proc.exitValue()
         val text = if (out.isBlank()) "(no output)" else out.take(200_000)
         if (code == 0) ToolResult(true, text) else ToolResult(false, "exit $code\n$text")
